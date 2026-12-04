@@ -45,22 +45,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
 
-  free-threaded:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: example
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@v7
-        with:
-          python-version: "3.15t"
-      - run: uv sync --locked
-      - run: uv run --no-sync python -c 'import example_module, sys; assert not sys._is_gil_enabled()'
-      - run: uv run --no-sync pytest -v tests/test_concurrent_span_completion.py
-
   example:
     runs-on: ubuntu-latest
     defaults:
@@ -122,3 +106,13 @@ jobs:
               assert "example_module/py.typed" in archive.namelist()
           PY
           uv run --no-sync --with "$RUNNER_TEMP"/distributions/*.whl pytest -v
+
+      - name: Exercise concurrent span completion on free-threaded CPython
+        env:
+          UV_PYTHON: "3.15t"
+          UV_PROJECT_ENVIRONMENT: .venv-free-threaded
+        run: |
+          export PYO3_PYTHON="$PWD/$UV_PROJECT_ENVIRONMENT/bin/python"
+          uv sync --locked
+          uv run --no-sync python -c 'import example_module, sys; assert not sys._is_gil_enabled()'
+          PYTHON_GIL=0 uv run --no-sync pytest -v tests/test_concurrent_span_completion.py

@@ -1,6 +1,9 @@
 //! Span export functionality - converts Rust SpanData to Python ReadableSpan.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, SystemTime};
 
 use opentelemetry::{Context, trace::SpanKind};
@@ -11,7 +14,6 @@ use opentelemetry_sdk::{
 };
 use pyo3::{
     prelude::*,
-    sync::PyOnceLock,
     types::{PyDict, PyList},
 };
 
@@ -20,7 +22,6 @@ use pyo3::{
 // ============================================================================
 
 /// Cached Python classes for span conversion.
-/// Using PyOnceLock to cache imports across calls.
 pub(crate) struct PythonClasses {
     pub span_context_class: Py<PyAny>,
     pub span_kind_class: Py<PyAny>,
@@ -34,31 +35,35 @@ pub(crate) struct PythonClasses {
     pub status_code_class: Py<PyAny>,
 }
 
-static PYTHON_CLASSES: PyOnceLock<PythonClasses> = PyOnceLock::new();
+static PYTHON_CLASSES: OnceLock<PythonClasses> = OnceLock::new();
 
 pub(crate) fn get_python_classes(py: Python<'_>) -> PyResult<&PythonClasses> {
-    PYTHON_CLASSES.get_or_try_init(py, || {
-        let trace_module = py.import("opentelemetry.trace")?;
-        let sdk_trace_module = py.import("opentelemetry.sdk.trace")?;
-        let resources_module = py.import("opentelemetry.sdk.resources")?;
-        let instrumentation_module = py.import("opentelemetry.sdk.util.instrumentation")?;
-        let status_module = py.import("opentelemetry.trace.status")?;
+    if let Some(classes) = PYTHON_CLASSES.get() {
+        return Ok(classes);
+    }
+    // Imports and attribute lookups can run Python code and end another Rust span.
+    // Concurrent first callers can resolve the same classes independently.
+    let trace_module = py.import("opentelemetry.trace")?;
+    let sdk_trace_module = py.import("opentelemetry.sdk.trace")?;
+    let resources_module = py.import("opentelemetry.sdk.resources")?;
+    let instrumentation_module = py.import("opentelemetry.sdk.util.instrumentation")?;
+    let status_module = py.import("opentelemetry.trace.status")?;
 
-        Ok(PythonClasses {
-            span_context_class: trace_module.getattr("SpanContext")?.unbind(),
-            span_kind_class: trace_module.getattr("SpanKind")?.unbind(),
-            trace_flags_class: trace_module.getattr("TraceFlags")?.unbind(),
-            trace_state_class: trace_module.getattr("TraceState")?.unbind(),
-            readable_span_class: sdk_trace_module.getattr("ReadableSpan")?.unbind(),
-            event_class: sdk_trace_module.getattr("Event")?.unbind(),
-            resource_class: resources_module.getattr("Resource")?.unbind(),
-            instrumentation_scope_class: instrumentation_module
-                .getattr("InstrumentationScope")?
-                .unbind(),
-            status_class: status_module.getattr("Status")?.unbind(),
-            status_code_class: status_module.getattr("StatusCode")?.unbind(),
-        })
-    })
+    let classes = PythonClasses {
+        span_context_class: trace_module.getattr("SpanContext")?.unbind(),
+        span_kind_class: trace_module.getattr("SpanKind")?.unbind(),
+        trace_flags_class: trace_module.getattr("TraceFlags")?.unbind(),
+        trace_state_class: trace_module.getattr("TraceState")?.unbind(),
+        readable_span_class: sdk_trace_module.getattr("ReadableSpan")?.unbind(),
+        event_class: sdk_trace_module.getattr("Event")?.unbind(),
+        resource_class: resources_module.getattr("Resource")?.unbind(),
+        instrumentation_scope_class: instrumentation_module
+            .getattr("InstrumentationScope")?
+            .unbind(),
+        status_class: status_module.getattr("Status")?.unbind(),
+        status_code_class: status_module.getattr("StatusCode")?.unbind(),
+    };
+    Ok(PYTHON_CLASSES.get_or_init(|| classes))
 }
 
 // ============================================================================

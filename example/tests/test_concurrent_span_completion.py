@@ -3,7 +3,7 @@
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, get_ident
 
 import pytest
 from opentelemetry import trace
@@ -31,14 +31,14 @@ def run_with_collector():
     from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
 
     callbacks = Barrier(2)
-    received: list[ReadableSpan] = []
+    received: list[tuple[int, ReadableSpan]] = []
 
     class Collector(SpanProcessor):
         def on_end(self, span: ReadableSpan):
             if span.name == "process_request":
                 # Both attached Rust callers must be able to enter Python on_end.
                 callbacks.wait()
-                received.append(span)
+                received.append((get_ident(), span))
 
     provider = TracerProvider()
     provider.add_span_processor(Collector())
@@ -50,11 +50,8 @@ def run_with_collector():
             context = parent.get_span_context()
             example_module.traced_with_attributes(str(index), 1)
             # Check delivery before the caller returns or the provider is flushed.
-            (child,) = [
-                span
-                for span in received
-                if span.attributes and span.attributes["name"] == str(index)
-            ]
+            (child,) = [span for thread, span in received if thread == get_ident()]
+            assert child.attributes and child.attributes["name"] == str(index)
             assert child.parent and child.parent.span_id == context.span_id
             assert child.parent.trace_id == context.trace_id
             assert child.parent.trace_state == context.trace_state
