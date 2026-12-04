@@ -3,15 +3,12 @@
 use std::sync::OnceLock;
 
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry_sdk::{
-    Resource,
-    trace::{SdkTracerProvider, SimpleSpanProcessor},
-};
+use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
 use pyo3::prelude::*;
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::export::PySpanExporter;
+use crate::export::PySpanProcessor;
 
 /// Result of tracing initialization.
 #[derive(Debug, Clone)]
@@ -149,7 +146,7 @@ impl TracingBridge {
 /// Unlike earlier versions, this function **does not** check whether Python's
 /// `TracerProvider` is already configured: it installs the Rust subscriber
 /// unconditionally. The destination Python span processors are resolved
-/// dynamically on every span export (see [`crate::export::PySpanExporter`]),
+/// dynamically on every span end (see [`PySpanProcessor`]),
 /// so Python's `TracerProvider` can be configured, swapped, or torn down at
 /// any point during the process lifetime and subsequent Rust spans will
 /// follow. If no provider is configured when a span is exported, that span is
@@ -161,16 +158,9 @@ pub(crate) fn initialize_tracing(config: &TracingBridge) -> &'static TracingInit
             .with_service_name(config.service_name.to_string())
             .build();
 
-        // Use PySpanExporter to forward spans to Python's span processors.
-        // It resolves `trace.get_tracer_provider()` dynamically on each call
-        // to `export()`, so the target is not locked in at init time.
-        let exporter = PySpanExporter {
-            resource: resource.clone(),
-        };
-
         let provider = SdkTracerProvider::builder()
-            .with_resource(resource)
-            .with_span_processor(SimpleSpanProcessor::new(exporter))
+            .with_resource(resource.clone())
+            .with_span_processor(PySpanProcessor { resource })
             .build();
 
         // Create the OpenTelemetry layer. Keep the provider alive for the
