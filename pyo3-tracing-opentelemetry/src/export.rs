@@ -1,18 +1,19 @@
 //! Span export functionality - converts Rust SpanData to Python ReadableSpan.
 
-use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, SystemTime};
 
-use opentelemetry::trace::SpanKind;
+use opentelemetry::{Context, trace::SpanKind};
 use opentelemetry_sdk::{
     Resource,
     error::OTelSdkResult,
-    trace::{SpanData, SpanExporter as OTelSpanExporter},
+    trace::{Span, SpanData, SpanProcessor},
 };
 use pyo3::{
     prelude::*,
-    sync::PyOnceLock,
     types::{PyDict, PyList},
 };
 
@@ -21,7 +22,6 @@ use pyo3::{
 // ============================================================================
 
 /// Cached Python classes for span conversion.
-/// Using PyOnceLock to cache imports across calls.
 pub(crate) struct PythonClasses {
     pub span_context_class: Py<PyAny>,
     pub span_kind_class: Py<PyAny>,
@@ -35,57 +35,47 @@ pub(crate) struct PythonClasses {
     pub status_code_class: Py<PyAny>,
 }
 
-static PYTHON_CLASSES: PyOnceLock<PythonClasses> = PyOnceLock::new();
+static PYTHON_CLASSES: OnceLock<PythonClasses> = OnceLock::new();
 
 pub(crate) fn get_python_classes(py: Python<'_>) -> PyResult<&PythonClasses> {
-    PYTHON_CLASSES.get_or_try_init(py, || {
-        let trace_module = py.import("opentelemetry.trace")?;
-        let sdk_trace_module = py.import("opentelemetry.sdk.trace")?;
-        let resources_module = py.import("opentelemetry.sdk.resources")?;
-        let instrumentation_module = py.import("opentelemetry.sdk.util.instrumentation")?;
-        let status_module = py.import("opentelemetry.trace.status")?;
-
-        Ok(PythonClasses {
-            span_context_class: trace_module.getattr("SpanContext")?.unbind(),
-            span_kind_class: trace_module.getattr("SpanKind")?.unbind(),
-            trace_flags_class: trace_module.getattr("TraceFlags")?.unbind(),
-            trace_state_class: trace_module.getattr("TraceState")?.unbind(),
-            readable_span_class: sdk_trace_module.getattr("ReadableSpan")?.unbind(),
-            event_class: sdk_trace_module.getattr("Event")?.unbind(),
-            resource_class: resources_module.getattr("Resource")?.unbind(),
-            instrumentation_scope_class: instrumentation_module
-                .getattr("InstrumentationScope")?
-                .unbind(),
-            status_class: status_module.getattr("Status")?.unbind(),
-            status_code_class: status_module.getattr("StatusCode")?.unbind(),
-        })
-    })
-}
-
-// ============================================================================
-// PySpanExporter
-// ============================================================================
-
-/// Python span processor-based exporter that forwards spans to Python's OpenTelemetry
-/// by directly constructing ReadableSpan objects.
-///
-/// The target span processors are resolved **dynamically** from Python's current
-/// `TracerProvider` on every `export()` call, rather than captured once at init
-/// time. This means the embedding application can call
-/// `trace.set_tracer_provider(...)` or swap span processors at any point and
-/// subsequent Rust spans will be routed to the new destination.
-///
-/// If Python has no SDK `TracerProvider` (or it has no span processors) at the
-/// moment spans are exported, those spans are dropped silently.
-pub(crate) struct PySpanExporter {
-    /// Resource attributes to include in spans
-    pub resource: Resource,
-}
-
-impl std::fmt::Debug for PySpanExporter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PySpanExporter").finish()
+    if let Some(classes) = PYTHON_CLASSES.get() {
+        return Ok(classes);
     }
+    // Imports and attribute lookups can run Python code and end another Rust span.
+    // Concurrent first callers can resolve the same classes independently.
+    let trace_module = py.import("opentelemetry.trace")?;
+    let sdk_trace_module = py.import("opentelemetry.sdk.trace")?;
+    let resources_module = py.import("opentelemetry.sdk.resources")?;
+    let instrumentation_module = py.import("opentelemetry.sdk.util.instrumentation")?;
+    let status_module = py.import("opentelemetry.trace.status")?;
+
+    let classes = PythonClasses {
+        span_context_class: trace_module.getattr("SpanContext")?.unbind(),
+        span_kind_class: trace_module.getattr("SpanKind")?.unbind(),
+        trace_flags_class: trace_module.getattr("TraceFlags")?.unbind(),
+        trace_state_class: trace_module.getattr("TraceState")?.unbind(),
+        readable_span_class: sdk_trace_module.getattr("ReadableSpan")?.unbind(),
+        event_class: sdk_trace_module.getattr("Event")?.unbind(),
+        resource_class: resources_module.getattr("Resource")?.unbind(),
+        instrumentation_scope_class: instrumentation_module
+            .getattr("InstrumentationScope")?
+            .unbind(),
+        status_class: status_module.getattr("Status")?.unbind(),
+        status_code_class: status_module.getattr("StatusCode")?.unbind(),
+    };
+    Ok(PYTHON_CLASSES.get_or_init(|| classes))
+}
+
+// ============================================================================
+// PySpanProcessor
+// ============================================================================
+
+/// Forwards completed spans synchronously to the current Python span processors.
+/// Concurrent callers may enter Python independently, including during imports
+/// or callbacks that temporarily release the GIL.
+#[derive(Debug)]
+pub struct PySpanProcessor {
+    pub resource: Resource,
 }
 
 /// One-shot latch so we only warn once per process about missing
@@ -121,7 +111,7 @@ fn warn_once_on_import_failure(module: &str, err: &pyo3::PyErr) {
 ///
 /// Uses the `_active_span_processor._span_processors` private path because
 /// the OpenTelemetry Python SDK does not expose a public API for this.
-fn get_current_span_processors(py: Python<'_>) -> Option<Py<PyAny>> {
+fn get_current_span_processors(py: Python<'_>) -> Option<Bound<'_, PyAny>> {
     let trace = match py.import("opentelemetry.trace") {
         Ok(m) => m,
         Err(e) => {
@@ -152,85 +142,52 @@ fn get_current_span_processors(py: Python<'_>) -> Option<Py<PyAny>> {
         return None;
     }
 
-    Some(span_processors.unbind())
+    Some(span_processors)
 }
 
-impl OTelSpanExporter for PySpanExporter {
-    fn export(&self, batch: Vec<SpanData>) -> impl Future<Output = OTelSdkResult> + Send {
-        let mut errors: Vec<String> = Vec::new();
+impl SpanProcessor for PySpanProcessor {
+    fn on_start(&self, _span: &mut Span, _cx: &Context) {}
+
+    fn on_end(&self, span: SpanData) {
+        if !span.span_context.is_sampled() {
+            return;
+        }
 
         Python::attach(|py| {
-            // Resolve the current destination span processors dynamically.
-            // If Python has no provider right now, drop the batch silently:
-            // this lets tests and notebooks install/swap/teardown providers
-            // freely without keeping state alive on the Rust side.
-            let Some(span_processors) = get_current_span_processors(py) else {
+            let Some(processors) = get_current_span_processors(py) else {
                 return;
             };
-
-            for span_data in batch {
-                // Convert SpanData directly to Python ReadableSpan
-                match span_data_to_readable_span(py, &span_data, &self.resource) {
-                    Ok(readable_span) => {
-                        // Iterate over all span processors and call on_end on each
-                        match span_processors.bind(py).try_iter() {
-                            Ok(processors) => {
-                                for item in processors {
-                                    match item {
-                                        Ok(processor) => {
-                                            // Call processor.on_end(readable_span)
-                                            if let Err(err) =
-                                                processor.call_method1("on_end", (&readable_span,))
-                                            {
-                                                let msg = format!(
-                                                    "PySpanExporter: processor.on_end raised exception: {}",
-                                                    err
-                                                );
-                                                ::tracing::warn!("{}", msg);
-                                                errors.push(msg);
-                                            }
-                                        }
-                                        Err(err) => {
-                                            let msg = format!(
-                                                "PySpanExporter: failed to iterate span_processors: {}",
-                                                err
-                                            );
-                                            ::tracing::warn!("{}", msg);
-                                            errors.push(msg);
-                                        }
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                let msg = format!(
-                                    "PySpanExporter: failed to get iterator over span_processors: {}",
-                                    err
-                                );
-                                ::tracing::warn!("{}", msg);
-                                errors.push(msg);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let msg = format!(
-                            "PySpanExporter: failed to convert SpanData to ReadableSpan: {}",
-                            err
-                        );
-                        ::tracing::warn!("{}", msg);
-                        errors.push(msg);
-                    }
+            let readable_span = match span_data_to_readable_span(py, &span, &self.resource) {
+                Ok(span) => span,
+                Err(err) => {
+                    tracing::warn!("Failed to convert SpanData to ReadableSpan: {err}");
+                    return;
+                }
+            };
+            let processors = match processors.try_iter() {
+                Ok(iter) => iter,
+                Err(err) => {
+                    tracing::warn!("Failed to iterate Python span processors: {err}");
+                    return;
+                }
+            };
+            for processor in processors {
+                let result = processor.and_then(|p| p.call_method1("on_end", (&readable_span,)));
+                if let Err(err) = result {
+                    tracing::warn!("Failed to forward span to Python span processor: {err}");
                 }
             }
         });
+    }
 
-        let result = if errors.is_empty() {
-            Ok(())
-        } else {
-            let msg = errors.join("; ");
-            Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(msg))
-        };
+    fn force_flush(&self) -> OTelSdkResult {
+        // All callbacks complete on the thread ending the span.
+        Ok(())
+    }
 
-        std::future::ready(result)
+    fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+        // The Python provider owns the lifecycle of its processors.
+        Ok(())
     }
 }
 

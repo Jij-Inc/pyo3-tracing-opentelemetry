@@ -92,10 +92,10 @@ with tracer.start_as_current_span("python-parent"):
    - Extracts the current trace context from Python using W3C Trace Context propagation
    - Attaches that context so Rust spans become children of the Python span
 
-2. When Rust spans complete, the `PySpanExporter`:
-   - Resolves Python's **current** `TracerProvider` via `trace.get_tracer_provider()` on every span export
+2. When a sampled Rust span completes, the bridge's Rust span processor:
+   - Resolves Python's **current** `TracerProvider` via `trace.get_tracer_provider()`
    - Converts `SpanData` to Python `ReadableSpan` objects
-   - Calls `on_end()` on each of the provider's active span processors
+   - Calls `on_end()` synchronously on each active Python span processor. Callbacks for spans ending on different threads can run concurrently.
    - This allows spans to flow through to any Python exporter (Jaeger, OTLP, Console, etc.), and lets the embedding application add, swap, or tear down span processors at any point during the process lifetime
 
 > [!NOTE]
@@ -113,7 +113,8 @@ with tracer.start_as_current_span("python-parent"):
 - PyO3 `>=0.27, <0.31` (including 0.30.1)
 - Python 3.11+ with `opentelemetry-sdk` installed; use PyO3 0.30.1 for Python 3.15
 
-CI tests Python 3.15 with the PyO3 version in `Cargo.lock`.
+CI tests Python 3.15 with the PyO3 version in `Cargo.lock` and checks concurrent
+span completion on both GIL-enabled and free-threaded builds.
 
 The example releases Python with `Python::detach` during Rust work and
 reattaches when exporting spans. Run it on Python 3.15 with:
